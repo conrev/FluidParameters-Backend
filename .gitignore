@@ -6,3 +6,5 @@ notebooks
 # user-study session logs (participant data — never commit)
 sessions
 cohort.csv
+# /v3 message traces (handler/v3.py)
+logs
