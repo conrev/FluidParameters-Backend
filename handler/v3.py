@@ -14,21 +14,10 @@
 - Every `duel` carries `best` (brief §5): `null` in warm-up, then the current best layout among the
   fitting candidates (all of them when none fit) and pBest. `result.optimalParameter` uses the same
   rule, so finishing names the layout the last duel showed as best.
-
-Every frame in both directions is printed as a one-line summary and appended in full to a
-per-connection JSONL file under $PBO_V3_LOG_DIR (default logs/v3). Each record is stamped with the
-session phase at that moment (before-init, warmup, bo, after-result).
 """
 
 import asyncio
 import json
-import math
-import os
-import time
-import traceback
-import uuid
-from datetime import UTC, datetime
-from pathlib import Path
 
 import torch
 import websockets
@@ -40,17 +29,11 @@ from study.recorder import make_recorder
 
 connected_clients = set()
 
-#: Where the per-connection message traces go.
-LOG_DIR = Path(os.environ.get("PBO_V3_LOG_DIR", "logs/v3"))
-
 #: pBest (brief §5): posterior draws, seeded as optim.reporting does so the number is reproducible.
 BEST_SAMPLES = 256
 BEST_SEED = 0
 #: Joint sampling needs an N x N Cholesky. Above this many candidates pBest is left out.
 MAX_BEST_POINTS = 4096
-
-
-# ── Current best ─────────────────────────────────────────────────────────────
 
 
 def current_best(session) -> dict | None:
@@ -82,203 +65,12 @@ def current_best(session) -> dict | None:
     return {"params": session.configs[int(idx[k])], "pBest": round(p_best, 3)}
 
 
-# ── Formatting ───────────────────────────────────────────────────────────────
-
-
-def _short(duel_id) -> str:
-    return str(duel_id)[:8] if duel_id else "-"
-
-
-def _params(p) -> str:
-    if not isinstance(p, dict):
-        return str(p)
-    return "{" + ", ".join(f"{k}={v}" for k, v in p.items()) + "}"
-
-
-def summarise(msg: dict) -> str:
-    """One-line description of a frame, in either direction."""
-    kind = msg.get("type", "duel")  # duel answers may omit "type", as in /v2
-    if kind == "init":
-        space = msg.get("parameters")
-        if isinstance(space, str):
-            try:
-                space = json.loads(space)
-            except ValueError:
-                space = None
-        if isinstance(space, dict) and all(isinstance(v, list) for v in space.values()):
-            sizes = " x ".join(f"{k}({len(v)})" for k, v in space.items())
-            desc = f"{sizes} = {math.prod(len(v) for v in space.values())} candidates"
-        else:
-            desc = "parameters unreadable"
-        return f"init n_init={msg.get('n_init')} n_bo={msg.get('n_bo')} {desc}"
-    if kind == "duel" and "choice" in msg:
-        return f"duel answer {_short(msg.get('duelId'))} choice={msg.get('choice')}"
-    if kind == "duel":
-        prog = msg.get("progress") or {}
-        best = msg.get("best")
-        if "best" not in msg:
-            best_text = ""
-        elif best is None:
-            best_text = " best=null"
-        else:
-            best_text = f" best={_params(best.get('params'))} pBest={best.get('pBest')}"
-        return (
-            f"duel {_short(msg.get('duelId'))} {msg.get('phase')} "
-            f"{prog.get('current')}/{prog.get('total')} "
-            f"A={_params(msg.get('optionA'))} B={_params(msg.get('optionB'))}{best_text}"
-        )
-    if kind == "constraints":
-        cset = msg.get("set") if isinstance(msg.get("set"), dict) else {}
-        fits = msg.get("fits") if isinstance(msg.get("fits"), dict) else {}
-        set_ids = [c.get("id") for c in cset.get("constraints") or [] if isinstance(c, dict)]
-        return (
-            f"constraints set.version={cset.get('version')} set ids={set_ids} "
-            f"fits.params={fits.get('params')} rows={len(fits.get('rows') or [])}"
-        )
-    if kind == "constraintsAck":
-        return (
-            f"constraintsAck version={msg.get('version')} fitting={msg.get('fitting')}/"
-            f"{msg.get('candidates')} effective={msg.get('effective')} "
-            f"missing={msg.get('missing')} unmatched={msg.get('unmatched')}"
-        )
-    if kind == "finish":
-        return "finish"
-    if kind == "result":
-        return (
-            f"result optimalParameter={_params(msg.get('optimalParameter'))} "
-            f"comparisons={msg.get('totalComparison')}"
-        )
-    if kind == "error":
-        return f"error: {msg.get('message')}"
-    if kind == "connected":
-        return f"connected: {msg.get('message')}"
-    return f"{kind} (unrecognised type)"
-
-
-def _state_text(state: dict) -> str:
-    if state["phase"] == "before-init":
-        return "phase=before-init"
-    pending = ",".join(_short(d) for d in state["pending"]) or "-"
-    return f"phase={state['phase']} duels={state['duelsDone']} pending={pending}"
-
-
-# ── Trace ────────────────────────────────────────────────────────────────────
-
-
-class ConnectionTrace:
-    """Prints one line per frame and appends the full frame to this connection's JSONL file.
-
-    Never raises: losing the trace must not take down a session.
-    """
-
-    def __init__(self, websocket) -> None:
-        self.conn = uuid.uuid4().hex[:6]
-        self._t0 = time.perf_counter()
-        self._last_in = None
-        self._warned = False
-        self.file = None
-        try:
-            LOG_DIR.mkdir(parents=True, exist_ok=True)
-            self.file = LOG_DIR / f"{datetime.now():%Y%m%d-%H%M%S}_{self.conn}.jsonl"
-        except OSError as exc:
-            self._say("!!", f"could not create {LOG_DIR} ({exc}); printing only")
-        self.event("open", peer=str(getattr(websocket, "remote_address", None)), log=str(self.file))
-
-    def _say(self, arrow: str, text: str) -> None:
-        stamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-        print(f"{stamp} [v3 {self.conn}] {arrow} {text}", flush=True)
-
-    def _write(self, record: dict) -> None:
-        if self.file is None:
-            return
-        record = {
-            "at": datetime.now(UTC).isoformat(timespec="milliseconds"),
-            "t": round(time.perf_counter() - self._t0, 3),
-            "conn": self.conn,
-            **record,
-        }
-        try:
-            with open(self.file, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, default=str) + "\n")
-        except OSError as exc:
-            if not self._warned:
-                self._warned = True
-                self._say("!!", f"trace write failed ({exc}); printing only")
-
-    def inbound(self, raw, msg: dict, state: dict) -> None:
-        self._last_in = time.perf_counter()
-        self._say("<-", f"{summarise(msg)}  | {_state_text(state)}")
-        self._write({"dir": "in", "size": len(raw), "state": state, "msg": msg})
-
-    def bad_frame(self, raw, exc: Exception, state: dict) -> None:
-        self._say("!!", f"frame is not JSON ({exc}): {str(raw)[:200]!r}")
-        self._write({"dir": "in", "size": len(raw), "state": state, "error": str(exc),
-                     "raw": str(raw)[:5000]})
-
-    def outbound(self, msg: dict, state: dict, extra: dict | None = None) -> None:
-        ms = None
-        if self._last_in is not None:
-            ms = round((time.perf_counter() - self._last_in) * 1e3, 1)
-        after = "" if ms is None else f"  ({ms:.0f} ms after the last message in)"
-        more = "" if not extra else " " + " ".join(f"{k}={v}" for k, v in extra.items())
-        self._say("->", f"{summarise(msg)}{more}{after}")
-        self._write({"dir": "out", "ms": ms, "state": state, "msg": msg, **(extra or {})})
-
-    def note(self, text: str, **fields) -> None:
-        self._say("..", text)
-        self._write({"dir": "note", "text": text, **fields})
-
-    def event(self, kind: str, **fields) -> None:
-        self._say("**", f"{kind} " + " ".join(f"{k}={v}" for k, v in fields.items()))
-        self._write({"dir": "event", "event": kind, **fields})
-
-
-def session_state(session, finished: bool) -> dict:
-    """Phase and pending duels at this moment. Read-only look at the session's internals."""
-    if session is None:
-        return {"phase": "before-init"}
-    return {
-        "phase": "after-result" if finished else session._phase,
-        "duelsDone": session._duels_done,
-        "pending": [] if finished else list(session._pending),
-    }
-
-
-def duel_weights(session, msg: dict) -> dict | None:
-    """Trace only: the marks' weight of the two layouts in an outgoing duel."""
-    pair = session._pending.get(msg.get("duelId")) if session is not None else None
-    if session is None or session.weights is None or pair is None:
-        return None
-    a, b = pair
-    return {"wA": round(float(session.weights[a]), 3), "wB": round(float(session.weights[b]), 3)}
-
-
-def check_constraints(msg: dict, trace: ConnectionTrace) -> None:
-    """Log-only check from brief §3: the set's ids should match `fits.constraints`."""
-    cset, fits = msg.get("set"), msg.get("fits")
-    if not isinstance(cset, dict):
-        trace.note("WARNING: constraints message has no 'set' object")
-        return
-    ids = (fits.get("constraints") or []) if isinstance(fits, dict) else []
-    set_ids = [c.get("id") for c in cset.get("constraints") or [] if isinstance(c, dict)]
-    if set_ids != list(ids):
-        trace.note(f"WARNING: set ids {set_ids} differ from fits.constraints {ids} "
-                   "(brief §3: warn only, the fits still count)")
-
-
-# ── Handler ──────────────────────────────────────────────────────────────────
-
-
 async def handle_client(websocket):
     connected_clients.add(websocket)
     session = None  # per-connection state
     recorder = None
     last_result = None  # the result once one has gone out; None while the session is running
-    trace = ConnectionTrace(websocket)
     loop = asyncio.get_running_loop()
-
-    def state() -> dict:
-        return session_state(session, last_result is not None)
 
     async def send(msg: dict) -> None:
         """Send one message, adding what /v3 attaches to duels and results."""
@@ -295,29 +87,24 @@ async def handle_client(websocket):
                 best = await loop.run_in_executor(None, current_best, session)
                 msg["optimalParameter"] = best["params"]
             last_result = msg
+        if msg.get("type") == "result":
+            print("One BO Loop Completed, Returning result")
         await websocket.send(json.dumps(msg))
-        trace.outbound(msg, state(), duel_weights(session, msg))
 
-    await send({"type": "connected", "message": "PBO Backend v3"})
+    await websocket.send(json.dumps({"type": "connected", "message": "PBO Backend v3"}))
 
     try:
         async for raw in websocket:
-            try:
-                data = json.loads(raw)  # parse once, here
-            except json.JSONDecodeError as exc:
-                trace.bad_frame(raw, exc, state())
-                raise  # same outcome as /v2: the connection ends
-            trace.inbound(raw, data, state())
+            data = json.loads(raw)  # parse once, here
             msg_type = data.get("type", "duel")
             responses = []
 
             if msg_type == "constraints":
-                phase = state()["phase"]
-                check_constraints(data, trace)
                 if session is None:
                     responses = [{"type": "error",
                                   "message": "send 'init' before 'constraints'"}]
                 else:
+                    phase = "after-result" if last_result is not None else session._phase
                     try:
                         weights, counts = read_fits(data, session.configs)
                     except ValueError as exc:
@@ -329,9 +116,6 @@ async def handle_client(websocket):
                         cset = data.get("set") if isinstance(data.get("set"), dict) else {}
                         responses = [{"type": "constraintsAck", "version": cset.get("version"),
                                       **counts}]
-                        if weights is not None and counts["fitting"] == 0:
-                            trace.note("nothing fits: duels use the closest layouts (w >= 0.9 max w),"
-                                       " best uses all candidates (brief §4, §5)")
                         # Brief §6: in BO the pending duel is replaced; after a result the session
                         # reopens. In warm-up the ack is all.
                         if phase == "bo":
@@ -359,14 +143,6 @@ async def handle_client(websocket):
                 recorder = make_recorder(
                     data.get("study") or {"participantId": data.get("participantId")}
                 )
-                in_paper_folder = (
-                    recorder is not None
-                    and recorder.dir.parent.resolve() == Path("sessions").resolve()
-                )
-                if in_paper_folder:
-                    trace.note("WARNING: this session is recorded in ./sessions with the paper's "
-                               "participants; set PBO_SESSION_LOG_DIR or "
-                               "PBO_DISABLE_SESSION_LOG=1")
                 session = PreferentialBOSession(
                     json.loads(data["parameters"]),
                     n_init=n_init,
@@ -415,16 +191,7 @@ async def handle_client(websocket):
         # An abandoned session is study data too: record why it ended before finalising.
         if recorder is not None:
             recorder.close("disconnected")
-    except Exception as exc:
-        trace.event("crashed", error=repr(exc), traceback=traceback.format_exc())
-        raise
     finally:
-        trace.event(
-            "closed",
-            code=getattr(websocket, "close_code", None),
-            reason=getattr(websocket, "close_reason", None),
-            **state(),
-        )
         if recorder is not None:
             recorder.close("closed")
         connected_clients.discard(websocket)
