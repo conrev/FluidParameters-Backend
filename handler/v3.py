@@ -1,12 +1,15 @@
 """
 /v3 handler: PBO with user-authored constraints (design/V3_CONSTRAINTS.md).
 
-Current stage:
-- `init` and duel answers behave as in /v2, except that a duel answer after a result gets an error.
-  Duel selection doesn't use the weights yet.
-- `constraints`: the fits are read into one weight per candidate (optim/constraints.py) and the
-  `constraintsAck` carries the brief §3 counts. The follow-ups in brief §6 (a fresh duel in BO,
-  reopening after a result) aren't built.
+- `init` and duel answers work as in /v2, except that a duel answer after a result gets an error.
+- `constraints` (any time after `init`): the fits are read into one weight per candidate
+  (optim/constraints.py) and the `constraintsAck` carries the brief §3 counts. Then, by phase
+  (brief §6):
+    warm-up       ack only; the weights apply from the BO phase.
+    BO            ack, then a fresh duel chosen under the new weights replaces the pending one.
+    after result  ack, then the session reopens with a fresh duel and ends only on `finish`.
+- BO duels are chosen among the candidates that meet the marks (optim/PBO.py,
+  `_select_next_duel_weighted`).
 - `finish` gets the `result` and ends the session.
 - Every `duel` carries `best` (brief §5): `null` in warm-up, then the current best layout among the
   fitting candidates (all of them when none fit) and pBest. `result.optimalParameter` uses the same
@@ -14,8 +17,7 @@ Current stage:
 
 Every frame in both directions is printed as a one-line summary and appended in full to a
 per-connection JSONL file under $PBO_V3_LOG_DIR (default logs/v3). Each record is stamped with the
-session phase at that moment (before-init, warmup, bo, after-result), so the timing of Unity's
-messages can be checked against brief §5–§6.
+session phase at that moment (before-init, warmup, bo, after-result).
 """
 
 import asyncio
@@ -41,13 +43,6 @@ connected_clients = set()
 #: Where the per-connection message traces go.
 LOG_DIR = Path(os.environ.get("PBO_V3_LOG_DIR", "logs/v3"))
 
-#: Parts of brief §6 not built yet. Printed when `constraints` arrives in that phase, so the gap
-#: shows in the trace.
-NOT_BUILT_YET = {
-    "bo": "a fresh duel replacing the pending one (§6)",
-    "after-result": "a fresh duel, reopening the session (§6)",
-}
-
 #: pBest (brief §5): posterior draws, seeded as optim.reporting does so the number is reproducible.
 BEST_SAMPLES = 256
 BEST_SEED = 0
@@ -58,7 +53,7 @@ MAX_BEST_POINTS = 4096
 # ── Current best ─────────────────────────────────────────────────────────────
 
 
-def current_best(session, weights: torch.Tensor | None) -> dict | None:
+def current_best(session) -> dict | None:
     """
     Brief §5: the layout `result.optimalParameter` names if the participant finishes now, and how
     sure the model is of it.
@@ -70,7 +65,7 @@ def current_best(session, weights: torch.Tensor | None) -> dict | None:
 
     `sample_surface` seeds its own draws and restores the RNG, so the duel sequence is unaffected.
     """
-    model = session.model
+    model, weights = session.model, session.weights
     if model is None:
         return None
     idx = torch.arange(session.N)
@@ -220,13 +215,14 @@ class ConnectionTrace:
         self._write({"dir": "in", "size": len(raw), "state": state, "error": str(exc),
                      "raw": str(raw)[:5000]})
 
-    def outbound(self, msg: dict, state: dict) -> None:
+    def outbound(self, msg: dict, state: dict, extra: dict | None = None) -> None:
         ms = None
         if self._last_in is not None:
             ms = round((time.perf_counter() - self._last_in) * 1e3, 1)
         after = "" if ms is None else f"  ({ms:.0f} ms after the last message in)"
-        self._say("->", f"{summarise(msg)}{after}")
-        self._write({"dir": "out", "ms": ms, "state": state, "msg": msg})
+        more = "" if not extra else " " + " ".join(f"{k}={v}" for k, v in extra.items())
+        self._say("->", f"{summarise(msg)}{more}{after}")
+        self._write({"dir": "out", "ms": ms, "state": state, "msg": msg, **(extra or {})})
 
     def note(self, text: str, **fields) -> None:
         self._say("..", text)
@@ -246,6 +242,15 @@ def session_state(session, finished: bool) -> dict:
         "duelsDone": session._duels_done,
         "pending": [] if finished else list(session._pending),
     }
+
+
+def duel_weights(session, msg: dict) -> dict | None:
+    """Trace only: the marks' weight of the two layouts in an outgoing duel."""
+    pair = session._pending.get(msg.get("duelId")) if session is not None else None
+    if session is None or session.weights is None or pair is None:
+        return None
+    a, b = pair
+    return {"wA": round(float(session.weights[a]), 3), "wB": round(float(session.weights[b]), 3)}
 
 
 def check_constraints(msg: dict, trace: ConnectionTrace) -> None:
@@ -269,15 +274,29 @@ async def handle_client(websocket):
     session = None  # per-connection state
     recorder = None
     last_result = None  # the result once one has gone out; None while the session is running
-    weights = None  # one weight per candidate from the latest constraints; None = no marks
     trace = ConnectionTrace(websocket)
+    loop = asyncio.get_running_loop()
 
     def state() -> dict:
         return session_state(session, last_result is not None)
 
     async def send(msg: dict) -> None:
+        """Send one message, adding what /v3 attaches to duels and results."""
+        nonlocal last_result
+        if msg.get("type") == "duel" and session is not None:
+            # Brief §5: every duel after warm-up carries the current best; null in warm-up.
+            if session._phase == "warmup":
+                msg["best"] = None
+            else:
+                msg["best"] = await loop.run_in_executor(None, current_best, session)
+        if msg.get("type") == "result" and last_result is None:
+            # Brief §5: optimalParameter is the current best, by the same rule and masking.
+            if session is not None and session.model is not None:
+                best = await loop.run_in_executor(None, current_best, session)
+                msg["optimalParameter"] = best["params"]
+            last_result = msg
         await websocket.send(json.dumps(msg))
-        trace.outbound(msg, state())
+        trace.outbound(msg, state(), duel_weights(session, msg))
 
     await send({"type": "connected", "message": "PBO Backend v3"})
 
@@ -290,39 +309,47 @@ async def handle_client(websocket):
                 raise  # same outcome as /v2: the connection ends
             trace.inbound(raw, data, state())
             msg_type = data.get("type", "duel")
+            responses = []
 
             if msg_type == "constraints":
                 phase = state()["phase"]
                 check_constraints(data, trace)
                 if session is None:
-                    response = {"type": "error", "message": "send 'init' before 'constraints'"}
+                    responses = [{"type": "error",
+                                  "message": "send 'init' before 'constraints'"}]
                 else:
                     try:
-                        new_weights, counts = read_fits(data, session.configs)
+                        weights, counts = read_fits(data, session.configs)
                     except ValueError as exc:
                         # Unreadable fits: keep the previous weights and say why.
-                        response = {"type": "error", "message": f"constraints not applied: {exc}"}
+                        responses = [{"type": "error",
+                                      "message": f"constraints not applied: {exc}"}]
                     else:
-                        weights = new_weights
+                        session.weights = weights
                         cset = data.get("set") if isinstance(data.get("set"), dict) else {}
-                        response = {"type": "constraintsAck", "version": cset.get("version"),
-                                    **counts}
+                        responses = [{"type": "constraintsAck", "version": cset.get("version"),
+                                      **counts}]
                         if weights is not None and counts["fitting"] == 0:
-                            trace.note("nothing fits: best uses all candidates (brief §5)")
-                        if phase in NOT_BUILT_YET:
-                            trace.note(f"brief also expects {NOT_BUILT_YET[phase]}: not built yet",
-                                       phase=phase)
+                            trace.note("nothing fits: duels use the closest layouts (w >= 0.9 max w),"
+                                       " best uses all candidates (brief §4, §5)")
+                        # Brief §6: in BO the pending duel is replaced; after a result the session
+                        # reopens. In warm-up the ack is all.
+                        if phase == "bo":
+                            responses.append(
+                                await loop.run_in_executor(None, session.replace_pending_duel)
+                            )
+                        elif phase == "after-result":
+                            last_result = None
+                            responses.append(await loop.run_in_executor(None, session.reopen))
             elif msg_type == "finish":
                 if session is None:
-                    response = {"type": "error", "message": "send 'init' before 'finish'"}
+                    responses = [{"type": "error", "message": "send 'init' before 'finish'"}]
                 elif last_result is not None:
-                    response = last_result  # already finished: send the same result again
+                    responses = [last_result]  # already finished: send the same result again
                 else:
                     # The same result the session builds when the duel cap is reached. Run off the
                     # event loop: it refits the model and samples the posterior.
-                    response = await asyncio.get_running_loop().run_in_executor(
-                        None, session._make_result
-                    )
+                    responses = [await loop.run_in_executor(None, session._make_result)]
             elif msg_type == "init":
                 n_init = data.get("n_init", 10)
                 n_iterations = data.get("n_bo", 12)
@@ -356,48 +383,33 @@ async def handle_client(websocket):
                     catch_every=int(data.get("catchEvery", 0) or 0),
                 )
                 last_result = None
-                weights = None
-                response = await session.start_async()
+                responses = [await session.start_async()]
             elif msg_type == "duel":
                 if session is None:
-                    response = {"type": "error", "message": "send 'init' before 'duel'"}
+                    responses = [{"type": "error", "message": "send 'init' before 'duel'"}]
                 elif last_result is not None:
                     # After `finish` the session's last duel is still pending; don't let an answer
                     # to it restart the duels.
-                    response = {"type": "error",
-                                "message": "session finished: duel answers are no longer accepted"}
+                    responses = [{"type": "error",
+                                  "message": "session finished: duel answers are no longer "
+                                             "accepted"}]
                 else:
                     try:
                         # "client" carries optional interface telemetry (decision time, viewpoint
                         # switches, playback events...). Recorded verbatim; never used by the
                         # optimiser.
-                        response = await session.submit_preference_async(
+                        responses = [await session.submit_preference_async(
                             data["duelId"], data["choice"], data.get("client")
-                        )
+                        )]
                     except (ValueError, RuntimeError) as exc:
                         if recorder is not None:
                             recorder.note("client_error", message=str(exc))
-                        response = {"type": "error", "message": str(exc)}
+                        responses = [{"type": "error", "message": str(exc)}]
             else:
-                response = {"type": "error", "message": f"unknown type: {msg_type!r}"}
+                responses = [{"type": "error", "message": f"unknown type: {msg_type!r}"}]
 
-            if response.get("type") == "duel" and session is not None:
-                # Brief §5: every duel after warm-up carries the current best; null in warm-up.
-                if session._phase == "warmup":
-                    response["best"] = None
-                else:
-                    response["best"] = await asyncio.get_running_loop().run_in_executor(
-                        None, current_best, session, weights
-                    )
-            if response.get("type") == "result" and last_result is None:
-                # Brief §5: optimalParameter is the current best, by the same rule and masking.
-                if session is not None and session.model is not None:
-                    best = await asyncio.get_running_loop().run_in_executor(
-                        None, current_best, session, weights
-                    )
-                    response["optimalParameter"] = best["params"]
-                last_result = response
-            await send(response)
+            for response in responses:
+                await send(response)
 
     except websockets.exceptions.ConnectionClosed:
         # An abandoned session is study data too: record why it ended before finalising.

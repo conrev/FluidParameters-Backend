@@ -107,9 +107,14 @@ def select_next_duel(
     prev_winner_idx: Optional[int] = None,  # global index of current best (the incumbent)
     max_batch_size: int = 2048,  # candidates evaluated per batch (memory only)
     return_value: bool = False,  # also return the acquisition value at the chosen challenger
+    weights: Optional[torch.Tensor] = None,  # /v3: (N,) per-candidate weights from the marks
+    min_w: float = 0.5,  # /v3: a candidate fits when its weight is >= min_w
 ) -> tuple[int, int]:
     """
     Select the next duel (challenger, reference) via EXACT discrete EUBO maximisation.
+
+    With ``weights`` (/v3, design/V3_CONSTRAINTS.md §4) the choice is restricted to candidates that
+    meet the marks; see `_select_next_duel_weighted`. Without them this function is unchanged.
 
     The analytic EUBO acquisition is evaluated at every candidate on the discrete grid and the
     exact argmax is returned — delegated to ``botorch.optim.optimize_acqf_discrete`` (no optimiser
@@ -127,6 +132,11 @@ def select_next_duel(
     chosen challenger when ``return_value`` is set (used by the study recorder; the falling EUBO
     value over a session is a readout of how much a further comparison is still expected to buy).
     """
+    if weights is not None:
+        return _select_next_duel_weighted(
+            model, all_X, weights, prev_winner_idx, min_w, max_batch_size, return_value
+        )
+
     if prev_winner_idx is None:
         with torch.no_grad():
             mean = model.posterior(all_X).mean.squeeze(-1)
@@ -147,6 +157,73 @@ def select_next_duel(
     if return_value:
         return challenger_idx, prev_winner_idx, float(acq_value)
     return challenger_idx, prev_winner_idx
+
+
+FALLBACK_FRAC = 0.9  # /v3: when nothing fits, duel among candidates with w >= 0.9 * max(w)
+
+
+def _select_next_duel_weighted(
+    model: PairwiseGP,
+    all_X: torch.Tensor,
+    weights: torch.Tensor,
+    prev_winner_idx: Optional[int],
+    min_w: float,
+    max_batch_size: int,
+    return_value: bool,
+):
+    """
+    /v3 duel selection (design/V3_CONSTRAINTS.md §4): EUBOC-style, with a fixed incumbent, known
+    feasibility (the marks' weights) and a shift-safe score:
+
+        challenger = argmax over fitting i != ref of  w(i) * (EUBO(x_i, x_ref) - mu(x_ref))
+
+    botorch's analytic EUBO, given a ``previous_winner``, already returns that bracket,
+    E[max(f_i - f_ref, 0)] = EUBO - mu(ref) >= 0. (It adds mu(ref) back only when there is no
+    previous winner.) So the score is w(i) times botorch's value: subtracting mu(ref) again would
+    undo the shift. A negative value would mean botorch changed this, so that raises.
+
+    - Fitting: w >= min_w. If nothing fits, the closest layouts: w >= FALLBACK_FRAC * max(w).
+    - Reference: the last winner if it fits, else the posterior-mean argmax among fitting ones.
+    - If the reference is the only fitting candidate, the other candidates are ranked by the same
+      score, so a duel can still be shown.
+    """
+    fits = weights >= min_w
+    if not bool(fits.any()):
+        fits = weights >= FALLBACK_FRAC * weights.max()
+
+    ref = prev_winner_idx
+    if ref is None or not bool(fits[ref]):
+        with torch.no_grad():
+            mean = model.posterior(all_X).mean.squeeze(-1)
+        ref = int(mean.masked_fill(~fits, float("-inf")).argmax())
+
+    keep = fits.clone()
+    keep[ref] = False  # the incumbent can't challenge itself
+    if not bool(keep.any()):
+        keep = torch.ones_like(fits)
+        keep[ref] = False
+    idx = keep.nonzero().squeeze(-1)
+
+    acqf = AnalyticExpectedUtilityOfBestOption(pref_model=model, previous_winner=all_X[[ref]])
+    with torch.no_grad():
+        gain = torch.cat([
+            acqf(all_X[idx[s:s + max_batch_size]].unsqueeze(-2))
+            for s in range(0, len(idx), max_batch_size)
+        ])
+    if bool((gain < -1e-9).any()):
+        raise RuntimeError(
+            "EUBO with a previous winner returned a negative value: botorch no longer returns "
+            "EUBO - mu(ref), so the /v3 score needs revisiting (_select_next_duel_weighted)"
+        )
+    w = weights[idx].to(gain)
+    if not bool((w > 0).any()):
+        w = torch.ones_like(w)  # every candidate has w = 0: let EUBO alone decide
+    score = w * gain
+    best = int(score.argmax())
+    challenger = int(idx[best])
+    if return_value:
+        return challenger, ref, float(score[best])
+    return challenger, ref
 
 
 def select_next_duel_ei(
@@ -338,6 +415,9 @@ class PreferentialBOSession:
         self._answered_pairs: list[tuple[int, int]] = []  # scored pairs, for repeat presentation
         self._catch_used: set[int] = set()         # indices into _answered_pairs already repeated
         self._deferred: Optional[dict] = None      # the real duel a catch trial displaced
+        # ── /v3 only (design/V3_CONSTRAINTS.md); /v2 never sets these ─────────────────────────
+        self.weights: Optional[torch.Tensor] = None  # (N,) weights from the marks; None = no marks
+        self._uncapped: bool = False                 # a reopened session ends only on `finish`
         # Space-filling warm-up: pick 2 candidates per warm-up duel via the chosen design.
         self._warmup_perm: list[int] = build_warmup_sequence(
             self.all_X, 2 * self.n_warmup, method=warmup, seed=seed
@@ -370,7 +450,7 @@ class PreferentialBOSession:
         self._last_acq_value = None
         if self.method == "eubo":
             a, b, value = select_next_duel(
-                self.model, self.all_X, self.prev_winner, return_value=True
+                self.model, self.all_X, self.prev_winner, return_value=True, weights=self.weights
             )
             self._last_acq_value = value
         elif self.method == "ei":
@@ -616,7 +696,7 @@ class PreferentialBOSession:
 
             # Warmup complete — switch to BO
             self._phase = "bo"
-            if self.n_iterations == 0:
+            if self.n_iterations == 0 and not self._uncapped:
                 return self._make_result()
             self._refit()
             return self._maybe_catch(self._make_duel(*self._next_bo_pair(), phase="bo"))
@@ -625,9 +705,37 @@ class PreferentialBOSession:
         self._refit()
         self._bo_step += 1
 
-        if self._bo_step >= self.n_iterations:
+        if self._bo_step >= self.n_iterations and not self._uncapped:
             return self._make_result()
         return self._maybe_catch(self._make_duel(*self._next_bo_pair(), phase="bo"))
+
+    def replace_pending_duel(self) -> dict:
+        """
+        /v3 (design/V3_CONSTRAINTS.md §6): withdraw the pending duel and return a fresh one chosen
+        under the current ``weights``. Used when the marks change in the BO phase. An answer to the
+        withdrawn duel id then gets the usual unknown-duel error.
+
+        In warm-up (only reachable through `reopen`) it re-presents the current warm-up pair.
+        """
+        self._pending.clear()
+        self._pending_reference.clear()
+        self._catch_ids.clear()
+        self._deferred = None
+        if self._phase == "warmup":
+            k = self._warmup_step * 2
+            return self._make_duel(
+                self._warmup_perm[k], self._warmup_perm[k + 1], phase="warmup"
+            )
+        return self._make_duel(*self._next_bo_pair(), phase="bo")
+
+    def reopen(self) -> dict:
+        """
+        /v3 (design/V3_CONSTRAINTS.md §6): continue a session after its result, when the marks
+        change. Returns a fresh duel. From now on the session ends only when Unity sends `finish`:
+        the ``n_iterations`` cap no longer applies.
+        """
+        self._uncapped = True
+        return self.replace_pending_duel()
 
     # ── Public API  (async) ──────────────────────────────────────────────────
 
